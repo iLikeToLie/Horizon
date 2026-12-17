@@ -136,8 +136,8 @@ export const register: Register = on => {
     })
     await $.command.register({
       name: 'handoff',
-      description: 'Clear and copy the handoff note written before the cache went cold, to paste and send; now to write one at once, show to read it (horizon)',
-      argumentHint: '[now | show]',
+      description: 'Clear and copy the handoff note written before the cache went cold, to paste and send; now to write one at once, go to write one and clear and copy it, show to read it (horizon)',
+      argumentHint: '[now | go | show]',
     })
     updateStatus($, s, now)
     // The band's figures and its ticker: the countdown, agents, and the handoff's moment.
@@ -154,6 +154,8 @@ export const register: Register = on => {
     await reseat($, s)
     const arg = String(e.args ?? '').trim()
     if (arg === 'now') return { text: await handoffNow($, s) }
+    // /handoff go: a current note is cleared and copied at once; otherwise one is written first, then cleared and copied.
+    if (arg === 'go' && !(s.note && s.note.forTurn === s.turnNo)) return { text: await handoffNow($, s, note => { void clearAndCopy($, note.text) }) }
     const note = s.note
     const now = await $.clock.now()
     // An out-of-date note can still be read, marked as such; only a current one is continued from.

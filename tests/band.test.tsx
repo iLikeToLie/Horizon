@@ -177,6 +177,59 @@ test('the terminal has the same card and buttons as the desktop', async ($, on) 
   await band.unmount()
 })
 
+test('/handoff go writes the note over the warm cache, then clears and copies it in one command', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const seen = world(on, {
+    fork: () => ({ isAnswered: true, text: 'Continuing from a previous conversation: one step.', usage: usage({ cache_creation_input_tokens: 100, output_tokens: 300 }) }),
+  })
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  await $.turn.complete(turn())
+  await clock.advance(5 * MIN)
+  expect((await $.command.run(cmd('handoff', 'go'))).text).toContain('the conversation clears')
+  await clock.advance(100)
+  expect(seen.forks).toBe(1)
+  expect(seen.logs).toEqual([])
+  expect(seen.commands).toEqual(['clear'])
+  expect(seen.copied[0]).toContain('one step')
+  expect(seen.toasts.some(t => t.includes('handoff note ready'))).toBe(false)
+})
+
+test('/handoff go with a note ready clears and copies it without writing another', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const seen = world(on, {
+    fork: () => ({ isAnswered: true, text: 'Continuing from a previous conversation: fix the parser.', usage: usage({ cache_creation_input_tokens: 100, output_tokens: 300 }) }),
+  })
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  await $.turn.complete(turn())
+  await clock.advance(52 * MIN)
+  expect(seen.forks).toBe(1)
+  await $.command.run(cmd('handoff', 'go'))
+  await clock.advance(100)
+  expect(seen.forks).toBe(1)
+  expect(seen.commands).toEqual(['clear'])
+  expect(seen.copied[0]).toContain('fix the parser')
+})
+
+test('/handoff go on a cold cache shows the re-write price first, and the second one pays it, then clears and copies', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const seen = world(on, {
+    fork: () => ({ isAnswered: true, text: 'Continuing from a previous conversation: the cold one.', usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000, output_tokens: 300 }) }),
+  })
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  await $.command.run(cmd('horizon', 'handoff off'))
+  await $.turn.complete(turn())
+  await clock.advance(2 * HOUR)
+  const first = (await $.command.run(cmd('handoff', 'go'))).text
+  expect(first).toContain('went cold')
+  expect(first).toContain('Run /handoff go again')
+  expect(seen.forks).toBe(0)
+  expect((await $.command.run(cmd('handoff', 'go'))).text).toContain('Writing a handoff note')
+  await clock.advance(100)
+  expect(seen.forks).toBe(1)
+  expect(seen.commands).toEqual(['clear'])
+  expect(seen.copied[0]).toContain('the cold one')
+})
+
 const agent = (id: string, description: string, status: AgentInfo['status']) => ({ id, description, type: 'general-purpose', status }) as AgentInfo
 
 test('/handoff now writes the note at once over the warm cache, in the background, and says when it is ready', async ($, on) => {
