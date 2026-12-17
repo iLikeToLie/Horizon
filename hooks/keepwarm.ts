@@ -75,8 +75,8 @@ export type State = {
   noteTriedFor: number
   noteWriting: boolean
   handoffAckedAt: number
-  /** A /handoff or /handoff go that will clear once its note is ready. A message sent in the meantime cancels it, so it never clears a conversation that moved on. */
-  autoClear: boolean
+  /** Messages sent so far. A /handoff that will clear reads it before its first await, and clears only if no message came since, so it never clears a conversation that moved on. */
+  messages: number
   hasBand: boolean
   sid: string
   deadline: number
@@ -549,7 +549,7 @@ export function handoffLine(s: State, now: number): string {
 
 export function freshState(): State {
   return {
-    handoffOn: true, note: null, lastNote: null, noteFailed: null, turnNo: 0, noteTriedFor: -1, noteWriting: false, handoffAckedAt: 0, autoClear: false,
+    handoffOn: true, note: null, lastNote: null, noteFailed: null, turnNo: 0, noteTriedFor: -1, noteWriting: false, handoffAckedAt: 0, messages: 0,
     hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, lastRequestAt: 0, lastModel: null, ctx: 0, compacted: false,
     resumedAt: 0, transcript: 0, guard: 'refuse', ackedAt: 0, coldWritePending: false, misses: [], pending: null, last: null, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, stepWrites: null, coldWrites: null, steps: 0, turnStepped: false, coldPings: 0, endingSid: '',
@@ -658,7 +658,6 @@ export async function handoffNow($: EngineInterface, s: State, onWritten?: (note
   }
   s.handoffAckedAt = 0
   s.noteTriedFor = s.turnNo
-  if (onWritten) s.autoClear = true
   // No await between the inFlight check above and writeHandoff's claim.
   void writeHandoff($, s).then(result => {
     if (result === 'written' && onWritten && s.note) onWritten(s.note)

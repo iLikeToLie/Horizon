@@ -331,6 +331,40 @@ test('/handoff with a note ready does not clear when a message is sent before th
   expect(seen.copied).toEqual([])
 })
 
+test('a message sent while /handoff is still at its first await cancels the clear', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const seen = world(on, {
+    fork: () => ({ isAnswered: true, text: 'Continuing from a previous conversation: fix the parser.', usage: usage({ cache_creation_input_tokens: 100, output_tokens: 300 }) }),
+  })
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  await $.turn.complete(turn())
+  await clock.advance(52 * MIN)
+  // Not awaited: the message lands while the command handler waits, before it would arm the clear.
+  const ran = $.command.run(cmd('handoff', ''))
+  const sent = $.prompt.submit({ text: 'wait', wait: false, origin: { kind: 'composer' } })
+  await Promise.all([ran, sent])
+  await clock.advance(100)
+  expect(seen.commands).toEqual([])
+  expect(seen.copied).toEqual([])
+})
+
+test('a message sent while /handoff go is still at its first await cancels the clear', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const held = heldFork('Continuing from a previous conversation: held.')
+  const seen = world(on, { fork: held.fork })
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  await $.turn.complete(turn())
+  await clock.advance(5 * MIN)
+  const ran = $.command.run(cmd('handoff', 'go'))
+  const sent = $.prompt.submit({ text: 'wait', wait: false, origin: { kind: 'composer' } })
+  await Promise.all([ran, sent])
+  await clock.advance(10)
+  held.answer()
+  await clock.advance(100)
+  expect(seen.commands).toEqual([])
+  expect(seen.copied).toEqual([])
+})
+
 test('/handoff go puts the note in the prompt box when no clipboard takes it', async ($, on) => {
   const clock = mock.clock(on, { now: NOW })
   const seen = world(on, {
