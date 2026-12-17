@@ -75,6 +75,8 @@ export type State = {
   noteTriedFor: number
   noteWriting: boolean
   handoffAckedAt: number
+  /** Messages sent so far. A /handoff that will clear reads it before its first await, and clears only if no message came since, so it never clears a conversation that moved on. */
+  messages: number
   hasBand: boolean
   sid: string
   deadline: number
@@ -547,7 +549,7 @@ export function handoffLine(s: State, now: number): string {
 
 export function freshState(): State {
   return {
-    handoffOn: true, note: null, lastNote: null, noteFailed: null, turnNo: 0, noteTriedFor: -1, noteWriting: false, handoffAckedAt: 0,
+    handoffOn: true, note: null, lastNote: null, noteFailed: null, turnNo: 0, noteTriedFor: -1, noteWriting: false, handoffAckedAt: 0, messages: 0,
     hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, lastRequestAt: 0, lastModel: null, ctx: 0, compacted: false,
     resumedAt: 0, transcript: 0, guard: 'refuse', ackedAt: 0, coldWritePending: false, misses: [], pending: null, last: null, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, stepWrites: null, coldWrites: null, steps: 0, turnStepped: false, coldPings: 0, endingSid: '',
@@ -636,30 +638,36 @@ export function noteCostEstimate(s: State, now: number): number | null {
  * /handoff now: a note written at once, whatever the idle time, keepwarm or the handoff switch.
  * On a cold cache the first call shows the re-write's price and a second within two minutes pays
  * it, as the guard does. The fork runs in the background (a command hook that waited on it would
- * hold the prompt); a toast says how it went. Returns the command's answer.
+ * hold the prompt); a toast says how it went. Returns the command's answer. With onWritten
+ * (/handoff go), a note that is written goes to it in place of the ready toast.
  */
-export async function handoffNow($: EngineInterface, s: State): Promise<string> {
+export async function handoffNow($: EngineInterface, s: State, onWritten?: (note: Note) => void): Promise<string> {
+  const again = onWritten ? '/handoff go' : '/handoff now'
   const now = await $.clock.now()
   if (!s.lastRequestAt || s.compacted) return 'Nothing to write a note from yet: the conversation needs a reply first (after a compaction, the next turn).'
-  if (s.inFlight) return s.noteWriting ? 'A handoff note is being written already; a toast says when it is ready.' : 'A keepwarm ping is out right now; try /handoff now again in a moment.'
+  if (s.inFlight && s.noteWriting && onWritten) return 'A handoff note is being written already, so /handoff go set up no clear. Once the band shows ✎ note, run /handoff go again.'
+  if (s.inFlight) return s.noteWriting ? 'A handoff note is being written already; a toast says when it is ready.' : `A keepwarm ping is out right now; try ${again} again in a moment.`
   if (s.note && s.note.forTurn === s.turnNo) return 'A note for this point of the conversation is ready already: /handoff to clear and continue from it, /handoff show to read it.'
   const usd = noteCostEstimate(s, now)
   if (isCold(s, now)) {
     if (!s.handoffAckedAt || now - s.handoffAckedAt >= HANDOFF_ACK_MS) {
       s.handoffAckedAt = now
       return `The prompt cache went cold ${fmtDuration(now - s.lastRequestAt - TTL_MS)} ago, so the note first re-writes up to ${s.ctx.toLocaleString('en-US')} tokens: about ${fmtUsd(usd)}. ` +
-        `Run /handoff now again within ${fmtDuration(HANDOFF_ACK_MS)} to pay it, or /clear and describe the task in a sentence or two.`
+        `Run ${again} again within ${fmtDuration(HANDOFF_ACK_MS)} to pay it, or /clear and describe the task in a sentence or two.`
     }
   }
   s.handoffAckedAt = 0
   s.noteTriedFor = s.turnNo
   // No await between the inFlight check above and writeHandoff's claim.
   void writeHandoff($, s).then(result => {
-    if (result === 'written') $.ui.toast(`horizon: handoff note ready (${fmtUsd(s.note?.usd ?? null)}). /handoff to clear and continue, /handoff show to read it.`)
+    if (result === 'written' && onWritten && s.note) onWritten(s.note)
+    else if (result === 'written') $.ui.toast(`horizon: handoff note ready (${fmtUsd(s.note?.usd ?? null)}). /handoff to clear and continue, /handoff show to read it.`)
     else if (result === 'failed') $.ui.toast(`horizon: the handoff note was not written: ${s.noteFailed ?? 'unknown error'}`)
-    else $.ui.toast('horizon: the conversation moved on while the note was written, so it was dropped. /handoff now to write a fresh one.')
+    else $.ui.toast(`horizon: the conversation moved on while the note was written, so it was dropped. ${again} to write a fresh one.`)
   })
-  return `Writing a handoff note (about ${fmtUsd(usd)}); a toast says when it is ready.`
+  return onWritten
+    ? `Writing a handoff note (about ${fmtUsd(usd)}); once it is ready the conversation clears and the note goes on your clipboard.`
+    : `Writing a handoff note (about ${fmtUsd(usd)}); a toast says when it is ready.`
 }
 
 /** What one ping costs: the last warm ping's bill, or a read of the context with a one-word answer. */

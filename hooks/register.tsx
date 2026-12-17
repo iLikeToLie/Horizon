@@ -5,7 +5,7 @@ import type { Fold } from '../types'
 import {
   AUTO_WARM_MS, BIG_TOKENS, DEFAULT_WINDOW_MS, HANDOFF_FROM_MS, KEY_ALWAYS, KEY_GUARD, KEY_HANDOFF, MIN_PING_MS, PING_AFTER_MS, TTL_MS, UNATTENDED, arm, armedText, card, coldUsd, deadlineKey, disarm, endConversation, everyKey, fmtDuration, fmtTok, fmtUsd, freshState, guardText, handoffLine, handoffNow, holdMs, isCold, markCompacted, mayBeCold, maybePrepareHandoff, outdate, parseDuration, ping, priceOf, prune, reseat, seat, seedFromResume, startWindow, statusText, stop, unknownText, updateStatus, warmUsd, windowVerdict,
 } from './keepwarm'
-import type { State } from './keepwarm'
+import type { Note, State } from './keepwarm'
 import { noteAnswer, noteCompaction, noteStep, noteTurnEnd, refreshRoster, registerAgents, resetAgents, stopLive, toggleAgents } from './agents'
 import { cellsOf, forecastFor, gaugeOf, lastReading, measureTurn, pushReading, resetWeather, seedWeather, short, sortLimits, sparkline, trend, w } from './weather'
 import type { Cell, Gauge } from './weather'
@@ -83,6 +83,18 @@ async function clearAndCopy($: EngineInterface, text: string) {
   }
 }
 
+/**
+ * Clears and copies the note only if nothing moved since the clear was asked for: the note is still the current one (a
+ * finished turn, /clear or resume drops it) and no message was sent since `asked`, the message count the command read
+ * before its first await. No await between this check and the /clear going out.
+ */
+function clearIfCurrent($: EngineInterface, s: State, note: Note, asked: number) {
+  if (s.messages === asked && s.note === note) return void clearAndCopy($, note.text)
+  $.ui.toast(s.note === note
+    ? 'horizon: a message came in before the clear, so nothing was cleared. /handoff clears and copies the note.'
+    : 'horizon: the conversation moved on before the clear, so nothing was cleared. /handoff go writes a fresh note.')
+}
+
 /** Every 30 s: the handoff's moment, the agents running, and a redraw for the countdowns. */
 async function tick($: EngineInterface, s: State) {
   await maybePrepareHandoff($, s)
@@ -136,8 +148,8 @@ export const register: Register = on => {
     })
     await $.command.register({
       name: 'handoff',
-      description: 'Clear and copy the handoff note written before the cache went cold, to paste and send; now to write one at once, show to read it (horizon)',
-      argumentHint: '[now | show]',
+      description: 'Clear and copy the handoff note written before the cache went cold, to paste and send; now to write one at once, go to write one and clear and copy it, show to read it (horizon)',
+      argumentHint: '[now | go | show]',
     })
     updateStatus($, s, now)
     // The band's figures and its ticker: the countdown, agents, and the handoff's moment.
@@ -151,9 +163,13 @@ export const register: Register = on => {
   })
 
   on('command.run', { command: 'handoff' }, async ($, e) => {
+    // Read before any await: a message sent from here on calls off the clear this command may set up.
+    const asked = s.messages
     await reseat($, s)
     const arg = String(e.args ?? '').trim()
     if (arg === 'now') return { text: await handoffNow($, s) }
+    // /handoff go: a current note is cleared and copied at once; otherwise one is written first, then cleared and copied.
+    if (arg === 'go' && !(s.note && s.note.forTurn === s.turnNo)) return { text: await handoffNow($, s, note => clearIfCurrent($, s, note, asked)) }
     const note = s.note
     const now = await $.clock.now()
     // An out-of-date note can still be read, marked as such; only a current one is continued from.
@@ -165,7 +181,7 @@ export const register: Register = on => {
     }
     if (arg === 'show') return { text: note.text }
     // A command hook cannot run /clear itself (it would wait on this hook): the clock runs it just after.
-    $.clock.after(50, () => { void clearAndCopy($, note.text) })
+    $.clock.after(50, () => clearIfCurrent($, s, note, asked))
     return { text: 'Clearing the conversation; the handoff note will be on your clipboard to paste once you have set the model and effort.' }
   })
 
@@ -273,8 +289,11 @@ export const register: Register = on => {
   // The message that pays. Only its first character is read.
   on('prompt.submit', async ($, e, next) => {
     if (e.origin.kind === 'plugin') return next(e)
+    const isMessage = typeof e.text === 'string' && !e.text.trimStart().startsWith('/')
+    // A message sent while a /handoff waits to clear: the clear would take it away, so it is called off, before any await.
+    if (isMessage) s.messages++
     await reseat($, s)
-    if (typeof e.text !== 'string' || e.text.trimStart().startsWith('/')) return next(e)
+    if (!isMessage) return next(e)
     const now = await $.clock.now()
     // Without the time of the last response nothing says whether the cache is cold: the price is shown once and the message goes through.
     if (s.resumedAt) {

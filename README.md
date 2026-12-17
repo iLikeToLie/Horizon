@@ -80,6 +80,8 @@ After 50 idle minutes, while the cache is still warm, the mod forks the conversa
 
 `/handoff now` writes a note at once, whatever the idle time or the switch, in the background; a toast says when it is ready. On a cold cache it first shows the rewrite price, and a second `/handoff now` within 2 minutes pays it.
 
+`/handoff go` does both in one command: it writes a note (or takes the one that is ready), then clears the conversation and copies the note, as `/handoff` does. On a cold cache it shows the rewrite price first, and a second `/handoff go` within 2 minutes pays it.
+
 ## Commands
 
     /keepwarm               keep the cache warm for 6 hours (a ping every 50 idle minutes)
@@ -91,7 +93,7 @@ After 50 idle minutes, while the cache is still warm, the mod forks the conversa
     /horizon guard warn     show the price and send, never hold
     /horizon guard refuse   hold a cold send once (default)
     /horizon handoff on|off
-    /handoff [now | show]
+    /handoff [now | go | show]
 
 Pings cost tokens: a cache read plus a one-word answer. A one-hour cache is the default on a subscription. On an API key, set `promptCacheTtl` to `"1h"`.
 

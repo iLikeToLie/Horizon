@@ -19,7 +19,7 @@ let turns = 0
 const turn = (): TurnCompleteInput => ({ answer: 'ok', durationMs: 1000, isAborted: false, turnId: 't' + ++turns, reason: 'answer', usage: usage() })
 
 // The engine beneath the mod: a live context of 200k tokens, two limits, a cost that grows per turn.
-function world(on: On, opts: { copies?: boolean; fork?: () => ModelForkResult; agents?: () => AgentInfo[]; steps?: TurnUsage[] } = {}) {
+function world(on: On, opts: { copies?: boolean; fork?: () => ModelForkResult | Promise<ModelForkResult>; agents?: () => AgentInfo[]; steps?: TurnUsage[] } = {}) {
   mock.store(on)
   const seen = { forks: 0, toasts: [] as string[], logs: [] as string[], entered: [] as string[], commands: [] as string[], filled: [] as string[], copied: [] as string[] }
   let cost = 1
@@ -44,9 +44,9 @@ function world(on: On, opts: { copies?: boolean; fork?: () => ModelForkResult; a
   on('ui.status', () => ({ value: undefined }))
   on('ui.toast', ($, e) => { seen.toasts.push(e.text); return { value: undefined } })
   on('ui.render', ($, e) => $.ui.resolve(e).Box({ children: [] }))
-  on('model.fork', () => {
+  on('model.fork', async () => {
     seen.forks++
-    return { value: opts.fork?.() ?? { isAnswered: true, text: 'warm', usage: usage({ cache_creation_input_tokens: 0 }) } }
+    return { value: (await opts.fork?.()) ?? { isAnswered: true, text: 'warm', usage: usage({ cache_creation_input_tokens: 0 }) } }
   })
   return seen
 }
@@ -175,6 +175,224 @@ test('the terminal has the same card and buttons as the desktop', async ($, on) 
   expect(textOf(await band.find({ key: 'row' }))).toContain('♨')
   expect(await band.find({ key: 'kw-off' })).toBeDefined()
   await band.unmount()
+})
+
+test('/handoff go writes the note over the warm cache, then clears and copies it in one command', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const seen = world(on, {
+    fork: () => ({ isAnswered: true, text: 'Continuing from a previous conversation: one step.', usage: usage({ cache_creation_input_tokens: 100, output_tokens: 300 }) }),
+  })
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  await $.turn.complete(turn())
+  await clock.advance(5 * MIN)
+  expect((await $.command.run(cmd('handoff', 'go'))).text).toContain('the conversation clears')
+  await clock.advance(100)
+  expect(seen.forks).toBe(1)
+  expect(seen.logs).toEqual([])
+  expect(seen.commands).toEqual(['clear'])
+  expect(seen.copied[0]).toContain('one step')
+  expect(seen.toasts.some(t => t.includes('handoff note ready'))).toBe(false)
+})
+
+test('/handoff go with a note ready clears and copies it without writing another', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const seen = world(on, {
+    fork: () => ({ isAnswered: true, text: 'Continuing from a previous conversation: fix the parser.', usage: usage({ cache_creation_input_tokens: 100, output_tokens: 300 }) }),
+  })
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  await $.turn.complete(turn())
+  await clock.advance(52 * MIN)
+  expect(seen.forks).toBe(1)
+  await $.command.run(cmd('handoff', 'go'))
+  await clock.advance(100)
+  expect(seen.forks).toBe(1)
+  expect(seen.commands).toEqual(['clear'])
+  expect(seen.copied[0]).toContain('fix the parser')
+})
+
+test('/handoff go on a cold cache shows the re-write price first, and the second one pays it, then clears and copies', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const seen = world(on, {
+    fork: () => ({ isAnswered: true, text: 'Continuing from a previous conversation: the cold one.', usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000, output_tokens: 300 }) }),
+  })
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  await $.command.run(cmd('horizon', 'handoff off'))
+  await $.turn.complete(turn())
+  await clock.advance(2 * HOUR)
+  const first = (await $.command.run(cmd('handoff', 'go'))).text
+  expect(first).toContain('went cold')
+  expect(first).toContain('Run /handoff go again')
+  expect(seen.forks).toBe(0)
+  expect((await $.command.run(cmd('handoff', 'go'))).text).toContain('Writing a handoff note')
+  await clock.advance(100)
+  expect(seen.forks).toBe(1)
+  expect(seen.commands).toEqual(['clear'])
+  expect(seen.copied[0]).toContain('the cold one')
+})
+
+// A fork the test answers when it chooses, to run what happens while a note is being written.
+function heldFork(text: string) {
+  let release: (r: ModelForkResult) => void = () => {}
+  const reply: ModelForkResult = { isAnswered: true, text, usage: usage({ cache_creation_input_tokens: 100, output_tokens: 300 }) }
+  return {
+    fork: () => new Promise<ModelForkResult>(res => { release = res }),
+    answer: () => release(reply),
+    fail: () => release({ isAnswered: false, reason: 'aborted' } as unknown as ModelForkResult),
+  }
+}
+
+type TestEngine = Parameters<Extract<Parameters<typeof test>[1], (...args: never[]) => unknown>>[0]
+
+async function goPending($: TestEngine, on: On, text = 'Continuing from a previous conversation: held.') {
+  const clock = mock.clock(on, { now: NOW })
+  const held = heldFork(text)
+  const seen = world(on, { fork: held.fork })
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  await $.turn.complete(turn())
+  await clock.advance(5 * MIN)
+  expect((await $.command.run(cmd('handoff', 'go'))).text).toContain('Writing a handoff note')
+  await clock.advance(10)
+  expect(seen.forks).toBe(1)
+  return { clock, held, seen }
+}
+
+test('/handoff go does not clear when a message is sent while the note is written', async ($, on) => {
+  const { clock, held, seen } = await goPending($, on)
+  await $.prompt.submit({ text: 'one more thing', wait: false, origin: { kind: 'composer' } })
+  held.answer()
+  await clock.advance(100)
+  expect(seen.commands).toEqual([])
+  expect(seen.copied).toEqual([])
+  expect(seen.toasts.some(t => t.includes('a message came in before the clear'))).toBe(true)
+  // The note is still there for a plain /handoff.
+  expect((await $.command.run(cmd('handoff', 'show'))).text).toContain('held')
+})
+
+test('/handoff go does not clear when a turn finishes while the note is written', async ($, on) => {
+  const { clock, held, seen } = await goPending($, on)
+  await $.turn.complete(turn())
+  held.answer()
+  await clock.advance(100)
+  expect(seen.commands).toEqual([])
+  expect(seen.toasts.some(t => t.includes('dropped'))).toBe(true)
+})
+
+test('/handoff go does not clear when the conversation is cleared while the note is written', async ($, on) => {
+  const { clock, held, seen } = await goPending($, on)
+  await $.session.end({ reason: 'clear', sessionId: 'S1' } as never)
+  held.answer()
+  await clock.advance(100)
+  expect(seen.commands).toEqual([])
+  expect(seen.copied).toEqual([])
+})
+
+test('/handoff go never clears when the note is not written', async ($, on) => {
+  const { clock, held, seen } = await goPending($, on)
+  held.fail()
+  await clock.advance(100)
+  expect(seen.commands).toEqual([])
+  expect(seen.copied).toEqual([])
+  expect(seen.toasts.some(t => t.includes('was not written'))).toBe(true)
+})
+
+test('/handoff go while a note is already being written sets up no clear and says so', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const held = heldFork('Continuing from a previous conversation: held.')
+  const seen = world(on, { fork: held.fork })
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  await $.turn.complete(turn())
+  await clock.advance(5 * MIN)
+  await $.command.run(cmd('handoff', 'now'))
+  await clock.advance(10)
+  expect((await $.command.run(cmd('handoff', 'go'))).text).toContain('set up no clear')
+  held.answer()
+  await clock.advance(100)
+  expect(seen.forks).toBe(1)
+  expect(seen.commands).toEqual([])
+  // Once it is ready, /handoff go clears and copies it.
+  await $.command.run(cmd('handoff', 'go'))
+  await clock.advance(100)
+  expect(seen.commands).toEqual(['clear'])
+  expect(seen.copied[0]).toContain('held')
+})
+
+test('/handoff with a note ready does not clear when a message is sent before the clear', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const seen = world(on, {
+    fork: () => ({ isAnswered: true, text: 'Continuing from a previous conversation: fix the parser.', usage: usage({ cache_creation_input_tokens: 100, output_tokens: 300 }) }),
+  })
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  await $.turn.complete(turn())
+  await clock.advance(52 * MIN)
+  await $.command.run(cmd('handoff', 'go'))
+  await $.prompt.submit({ text: 'wait', wait: false, origin: { kind: 'composer' } })
+  await clock.advance(100)
+  expect(seen.commands).toEqual([])
+  expect(seen.copied).toEqual([])
+})
+
+test('a message sent while /handoff is still at its first await cancels the clear', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const seen = world(on, {
+    fork: () => ({ isAnswered: true, text: 'Continuing from a previous conversation: fix the parser.', usage: usage({ cache_creation_input_tokens: 100, output_tokens: 300 }) }),
+  })
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  await $.turn.complete(turn())
+  await clock.advance(52 * MIN)
+  // Not awaited: the message lands while the command handler waits, before it would arm the clear.
+  const ran = $.command.run(cmd('handoff', ''))
+  const sent = $.prompt.submit({ text: 'wait', wait: false, origin: { kind: 'composer' } })
+  await Promise.all([ran, sent])
+  await clock.advance(100)
+  expect(seen.commands).toEqual([])
+  expect(seen.copied).toEqual([])
+})
+
+test('a message sent while /handoff go is still at its first await cancels the clear', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const held = heldFork('Continuing from a previous conversation: held.')
+  const seen = world(on, { fork: held.fork })
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  await $.turn.complete(turn())
+  await clock.advance(5 * MIN)
+  const ran = $.command.run(cmd('handoff', 'go'))
+  const sent = $.prompt.submit({ text: 'wait', wait: false, origin: { kind: 'composer' } })
+  await Promise.all([ran, sent])
+  await clock.advance(10)
+  held.answer()
+  await clock.advance(100)
+  expect(seen.commands).toEqual([])
+  expect(seen.copied).toEqual([])
+})
+
+test('/handoff go puts the note in the prompt box when no clipboard takes it', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const seen = world(on, {
+    copies: false,
+    fork: () => ({ isAnswered: true, text: 'Continuing from a previous conversation: no clipboard.', usage: usage({ cache_creation_input_tokens: 100, output_tokens: 300 }) }),
+  })
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  await $.turn.complete(turn())
+  await clock.advance(5 * MIN)
+  await $.command.run(cmd('handoff', 'go'))
+  await clock.advance(100)
+  expect(seen.commands).toEqual(['clear'])
+  expect(seen.filled[0]).toContain('no clipboard')
+  expect(seen.toasts.some(t => t.includes('prompt box instead'))).toBe(true)
+})
+
+test('/handoff go on a cold cache asks again once the 2-minute confirmation has passed', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const seen = world(on)
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  await $.command.run(cmd('horizon', 'handoff off'))
+  await $.turn.complete(turn())
+  await clock.advance(2 * HOUR)
+  expect((await $.command.run(cmd('handoff', 'go'))).text).toContain('went cold')
+  await clock.advance(3 * MIN)
+  expect((await $.command.run(cmd('handoff', 'go'))).text).toContain('went cold')
+  expect(seen.forks).toBe(0)
+  expect(seen.commands).toEqual([])
 })
 
 const agent = (id: string, description: string, status: AgentInfo['status']) => ({ id, description, type: 'general-purpose', status }) as AgentInfo
