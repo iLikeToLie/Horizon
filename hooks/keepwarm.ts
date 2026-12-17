@@ -75,6 +75,8 @@ export type State = {
   noteTriedFor: number
   noteWriting: boolean
   handoffAckedAt: number
+  /** A /handoff or /handoff go that will clear once its note is ready. A message sent in the meantime cancels it, so it never clears a conversation that moved on. */
+  autoClear: boolean
   hasBand: boolean
   sid: string
   deadline: number
@@ -547,7 +549,7 @@ export function handoffLine(s: State, now: number): string {
 
 export function freshState(): State {
   return {
-    handoffOn: true, note: null, lastNote: null, noteFailed: null, turnNo: 0, noteTriedFor: -1, noteWriting: false, handoffAckedAt: 0,
+    handoffOn: true, note: null, lastNote: null, noteFailed: null, turnNo: 0, noteTriedFor: -1, noteWriting: false, handoffAckedAt: 0, autoClear: false,
     hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, lastRequestAt: 0, lastModel: null, ctx: 0, compacted: false,
     resumedAt: 0, transcript: 0, guard: 'refuse', ackedAt: 0, coldWritePending: false, misses: [], pending: null, last: null, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, stepWrites: null, coldWrites: null, steps: 0, turnStepped: false, coldPings: 0, endingSid: '',
@@ -643,6 +645,7 @@ export async function handoffNow($: EngineInterface, s: State, onWritten?: (note
   const again = onWritten ? '/handoff go' : '/handoff now'
   const now = await $.clock.now()
   if (!s.lastRequestAt || s.compacted) return 'Nothing to write a note from yet: the conversation needs a reply first (after a compaction, the next turn).'
+  if (s.inFlight && s.noteWriting && onWritten) return 'A handoff note is being written already, so /handoff go set up no clear. Once the band shows ✎ note, run /handoff go again.'
   if (s.inFlight) return s.noteWriting ? 'A handoff note is being written already; a toast says when it is ready.' : `A keepwarm ping is out right now; try ${again} again in a moment.`
   if (s.note && s.note.forTurn === s.turnNo) return 'A note for this point of the conversation is ready already: /handoff to clear and continue from it, /handoff show to read it.'
   const usd = noteCostEstimate(s, now)
@@ -655,6 +658,7 @@ export async function handoffNow($: EngineInterface, s: State, onWritten?: (note
   }
   s.handoffAckedAt = 0
   s.noteTriedFor = s.turnNo
+  if (onWritten) s.autoClear = true
   // No await between the inFlight check above and writeHandoff's claim.
   void writeHandoff($, s).then(result => {
     if (result === 'written' && onWritten && s.note) onWritten(s.note)
